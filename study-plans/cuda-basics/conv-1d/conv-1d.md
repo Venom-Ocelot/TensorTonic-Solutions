@@ -1,93 +1,148 @@
-# <span style="font-size: 20px;">1D Convolution</span>
+# 1D Convolution
 
-<span style="font-size: 14px;">A 1D convolution slides a small filter along an input signal, producing one output per position from a weighted sum of a local window. It is the canonical **stencil**: every output reads a contiguous neighbourhood of the input, and adjacent outputs overlap heavily in the inputs they touch. That overlap - input **reuse** - is the entire systems story, because it is what separates a naive kernel that rereads DRAM from a fast one that loads each element once.</span>
+A **1D convolution** combines neighboring entries in a sequence to measure a local pattern. In an audio recording, the size of a single sample tells us little about how quickly the sound changed. Comparing neighboring samples reveals a sudden rise, and repeating that comparison along the recording locates each rise.
 
----
+In a neural network, a short list of weights determines which pattern produces a strong response. The input is a sequence of samples. At each position a group of consecutive samples forms a **window**. Each sample in that window gets multiplied by its corresponding weight, and the sum of the products becomes one output. A large response can indicate that the local signal has a shape the weights favor.
 
-## <span style="font-size: 16px;">The Operation</span>
+The interesting part for CUDA is that neighboring calculations can read almost exactly the same samples and still proceed independently. To see why, start by following the weights through two windows.
 
-<span style="font-size: 14px;">For an input of length $N$ and a filter of length $kN$, valid padding and stride 1, the output has length $N - kN + 1$. Using cross-correlation (no kernel flip), output position $i$ is:</span>
+## A filter that responds to a rise
+
+Take a signal with six readings in order, $4, 4, 7, 9, 3, 8$. We want to compare the latest reading in a group of three with the average of the two earlier readings. A steady signal should produce zero, a rise should produce a positive number, and a drop should produce a negative number.
+
+The weights $(-0.5, -0.5, 1)$ express that comparison. Each earlier reading contributes negative half its value. Adding the most recent reading then gives the difference we wanted. The short sequence of weights is called a **filter** or **kernel**.
+
+| Window position | Sample | Contribution |
+| --- | --- | --- |
+| First | 4 | $-2$ |
+| Second | 4 | $-2$ |
+| Third | 7 | $7$ |
+
+The total is $3$. Move one place to the right and the readings become $4, 7, 9$. The contributions are now $-2, -3.5, 9$, so the next response is $3.5$. Although the latest reading rose by just two from the previous sample, it stands three and a half above the average of its two predecessors.
+
+Pay attention to the reading $7$. It contributed its full value to the first calculation and negative half its value to the second. Its position in the signal stayed fixed. Its position **within the window** changed, which changed the weight it met.
+
+## What moves and what stays fixed
+
+Two kinds of position appear in every product. The window has a starting position in the full signal, and a weight has a position measured from the beginning of the filter. Counting both from zero makes the relationship especially clear. At start $i$, the weight at distance $a$ meets the sample at position $i+a$.
+
+Call the signal $x$, the weights $w$, and the number of weights $kN$. The response $y_i$ gathers all those products into a single number.
 
 $$
-\text{output}[i] = \sum_{a=0}^{kN-1} \text{input}[i+a] \cdot \text{kernel}[a]
+y_i = \sum_{a=0}^{kN-1} x_{i+a}w_a
 $$
 
-<span style="font-size: 14px;">All buffers are contiguous, row-major float arrays in device global memory. The filter is small and read-only, shared by every output. Output $i$ reads the window `input[i .. i+kN-1]`, so output $i+1$ reuses all but one of those elements. Valid padding means no edge values are synthesized: the output is strictly smaller than the input, and every window stays inside bounds, so there is no boundary special-casing on the read side.</span>
+The summation means that the starting position stays fixed while the distance runs through the filter. For three weights, there are three products regardless of how long the recording is. This is a dot product between the weights and a short part of the signal.
 
----
+There are two uses of the word kernel here. In signal processing it names the weights. In CUDA it also names the computation that runs on the device. When a problem describes a kernel of length three, that length belongs to the weights. The number of GPU threads depends on how many responses the signal can produce.
 
-## <span style="font-size: 16px;">Parallelization Strategy</span>
+## Why the order of the weights matters
 
-<span style="font-size: 14px;">The outputs are mutually independent, so the decomposition is **one thread per output element** over a one-dimensional grid. Each thread reconstructs its output index and runs the inner `kN`-step accumulation locally:</span>
+The operation above is technically **cross-correlation**. Deep learning commonly uses the word convolution for this convention. In mathematical convolution the weights would face the other way when placed over the same left to right window.
+
+For the first three readings, reversing the filter would give weights $(1, -0.5, -0.5)$. The resulting response would be $4-2-3.5=-1.5$. That measures how far the earliest sample sits above the average of the later two. Even the sign of the answer changed.
+
+A moving average makes a poor test of this distinction. Three equal weights stay the same under reversal. So does a symmetric filter such as $(1, -2, 1)$. If your calculations agree on both of those filters, you still need an asymmetric example to establish which end of the window receives the first weight.
+
+A particularly transparent test uses $(0, 1, 2)$. The leftmost sample makes no contribution, the middle contributes once, and the rightmost contributes twice. You can check the direction of the comparison without doing any fractional arithmetic.
+
+## Counting complete windows
+
+The signal contains $N$ samples. A window of length $kN$ occupies the starting position and the next $kN-1$ positions. Its final sample must be at most $N-1$, the last legal position in the signal.
 
 $$
-\text{idx} = \text{blockIdx.x} \times \text{blockDim.x} + \text{threadIdx.x}
+i + kN - 1 \le N - 1
 $$
 
-<span style="font-size: 14px;">A block size of 256 is conventional: a multiple of the 32-lane **warp** so no lanes are wasted, and large enough to give the scheduler many warps per **SM (Streaming Multiprocessor)** for latency hiding. The grid needs $\lceil (N - kN + 1) / 256 \rceil$ blocks, and a bounds check `if (idx < N - kN + 1)` guards the tail threads in the rounded-up final block from reading past the valid output range.</span>
+The latest possible start is therefore $N-kN$. Counting from zero through that start gives $N-kN+1$ responses. The extra one accounts for the window beginning at zero, including the case where the filter fills the entire signal.
 
-<span style="font-size: 14px;">The inner accumulation loop has a fixed trip count `kN` that is identical for every active thread, so a naive kernel has no **warp divergence**: all lanes march through the same window offsets in lockstep. The only branch is the bounds check at the top, and a small fixed `kN` is a natural candidate for `#pragma unroll`, turning the loop into a flat sequence of fused multiply-adds with no loop overhead and the filter offsets resolved at compile time.</span>
+Return to the six readings and the three weights. There are four complete windows, and the last one ends exactly at the final reading.
 
----
+| Start | Readings | Response |
+| --- | --- | --- |
+| 0 | $4,4,7$ | $3$ |
+| 1 | $4,7,9$ | $3.5$ |
+| 2 | $7,9,3$ | $-5$ |
+| 3 | $9,3,8$ | $2$ |
 
-## <span style="font-size: 16px;">Memory Hierarchy and Access Pattern</span>
+A start at position four would have only two samples available. Supplying an extra zero would change the question by introducing a reading outside the recording. The word **valid** means every weight must meet a real sample. **Stride one** means every consecutive start is considered.
 
-<span style="font-size: 14px;">A naive thread issues `kN` global loads of `input` plus `kN` loads of `kernel`, then one store. The killer is reuse: thread $i$ and thread $i+1$ load windows that overlap in `kN-1` positions, so across a block of 256 threads with a width-`kN` filter, each input element is fetched from DRAM roughly `kN` times. The arithmetic is trivial; the redundant global traffic is the bottleneck.</span>
+The response at position three belongs to the window starting there, even though our interpretation compares the reading at position five with earlier readings. A meaningful time label for a response and its physical place in the output buffer can differ.
 
-<span style="font-size: 14px;">Two parts of the hierarchy fix this. The filter is tiny and every thread reads the same `kN` weights, so it belongs in **constant memory**, which is cached and broadcasts a single address to all lanes of a warp in one access. The overlapping input is staged once into `__shared__` memory: a block loads a tile covering its outputs plus a **halo** of `kN-1` extra elements on the trailing edge, after which every window read hits shared memory instead of DRAM.</span>
+## Which outputs depend on a sample
 
-<span style="font-size: 14px;">Coalescing is favourable for the cooperative load. When the threads of a block read consecutive input addresses to fill the shared tile, the 32 lanes of a warp hit 32 consecutive words and the loads are fully **coalesced**. The naive per-thread window reads are also contiguous within each thread but redundant across threads, which is exactly what the tile eliminates.</span>
+Reading the table down a column of windows gives another way to understand overlap. The first reading appears once, the second appears twice, and the third appears three times. Near the right edge those counts fall again because there are fewer complete windows containing a late sample.
 
-<span style="font-size: 14px;">Shared memory sits in the **memory hierarchy** roughly an order of magnitude lower in latency than global memory and is explicitly managed per block, acting as a user-controlled L1. Constant memory is a separate read-only path with its own cache; its broadcast behaviour is ideal for the filter precisely because all lanes want the same weight at the same step, so a single cache line feeds the whole warp.</span>
+Change only the third reading from $7$ to $9$. The increase of two has a different effect depending on which weight is above that reading.
 
----
+- The first response rises by two because the changed sample meets the final weight.
+- The next two responses each fall by one because the changed sample meets one of the negative weights.
+- The final response stays at two because its window begins beyond the changed sample.
 
-## Memory-bound or compute-bound for small $kN$?
+The new responses are $5, 2.5, -6, 2$. This is a useful way to reason about local processing. Even in a recording with millions of samples, a change to one reading can affect at most three responses for this filter. A weight of zero could narrow the effect further.
 
-<span style="font-size: 14px;">Per output, the kernel performs `kN` multiply-adds ($2 \cdot kN$ FLOPs) against the bytes it moves. A naive kernel moves about `kN` input loads plus the store, so its **arithmetic intensity** is roughly $2 \cdot kN$ FLOPs per $4(kN+1)$ bytes, near $0.5$ FLOP/byte and far under the **roofline** ridge point of tens of FLOPs per byte. For the small filters typical here, 1D convolution is firmly **memory-bound**: redundant input traffic, not the multiplier, sets the runtime.</span>
+You can also run the argument backwards. If the very last response changes when only the first reading changes in this six-sample example, some calculation must have used a sample outside its intended window or written into another result's location.
 
-<span style="font-size: 14px;">Tiling raises intensity by collapsing the redundant loads to one per element, but with a small `kN` the reuse factor is small and the kernel stays bandwidth-limited. The optimization target is therefore effective bandwidth, not FLOP count.</span>
+## Independent work on the GPU
 
----
+The table of four windows can be read in any order. A thread working on the last response can finish before the first response exists. The sum for each window depends entirely on the original signal and the weights, which remain available to every thread.
 
-## <span style="font-size: 16px;">Hardware Utilization</span>
+This exercise gives one output to each active thread. Each thread holds its own running sum in a register, a small piece of storage private to that thread. After the first two products of the second window the running sum is $-5.5$. Another thread computing the third window may be holding $-8$ at the same stage. Neither partial result has a use outside its own window.
 
-<span style="font-size: 14px;">Because each output is independent and the inner loop is uniform, occupancy is the main utilization lever for the naive form: enough resident warps per SM to keep issuing loads while others wait on DRAM. A global load costs hundreds of cycles, and the GPU hides that not with caches but by switching to another ready warp, so launching enough blocks keeps the memory pipeline saturated.</span>
+Writing one completed value per window keeps these intermediate sums private. It also makes the amount of output traffic easy to predict. A filter with seven weights takes seven products per answer, yet it still needs just one completed float written for that answer.
 
-<span style="font-size: 14px;">The tiled form adds a `__syncthreads()` barrier between the cooperative load and the window reads, ensuring every thread sees the full tile and halo before computing. That barrier is the only synchronization, and the shared tile is small (block width plus `kN-1` floats), so it costs little occupancy.</span>
+There is an important difference between sharing a reading and sharing a destination. Two threads reading the same sample both see the original value. If a thread replaced that sample with its response, another thread could see the replacement before using the original. Separate input and output buffers keep the mathematical independence intact.
 
-<span style="font-size: 14px;">A subtlety in the tile load is the halo: a block of $T$ threads must populate $T + kN - 1$ tile slots, so the trailing `kN-1` elements need extra loads. A common scheme has the first `kN-1` threads issue a second strided load for the halo, which is a brief, contained source of divergence at load time but does not touch the uniform compute loop. The cost is negligible against the global traffic it removes.</span>
+## Where a block boundary falls
 
----
+The specified block contains 256 threads. For a signal of length 260 and a filter of length four, there are 257 complete windows. One full block covers starts zero through 255. A second block has a single useful start at 256.
 
-## <span style="font-size: 16px;">Naive vs Optimized</span>
+| Start | Samples covered | Location |
+| --- | --- | --- |
+| 255 | 255 through 258 | First block |
+| 256 | 256 through 259 | Second block |
+| 257 | Would reach 260 | Outside output |
 
-<span style="font-size: 14px;">The naive kernel is one thread per output, each independently reading its `kN`-element window from global memory. Correct, but it refetches every input about `kN` times and reads the filter from global memory on every step.</span>
+The final window in the first block reads three samples also needed by the second block. Both blocks can read those samples directly from device memory. Dividing the responses into blocks places no artificial boundary inside the recording.
 
-<span style="font-size: 14px;">1. **Constant-memory filter**: place the `kN` weights in constant memory so every warp broadcasts each weight in one cached access instead of a global load, removing the filter traffic entirely.</span>
+Notice that 257 is a legal position in the input signal. It still fails as a starting position for a four-sample window. Any thread beyond the final output has no complete dot product to compute. An extra read can already be invalid even when the eventual write would be suppressed.
 
-<span style="font-size: 14px;">2. **Shared-memory tile with halo**: each block cooperatively loads its output span plus a trailing `kN-1` halo into `__shared__` memory once, then every thread reads its window from shared memory. This reduces global input traffic from about `kN` reads per element to one, the central win for any stencil.</span>
+## How neighboring threads read the signal
 
-<span style="font-size: 14px;">A further refinement notes that for very small `kN` the constant-memory filter alone, combined with the hardware L1/L2 caches absorbing the overlapping reads, can rival an explicit shared tile, so the tile pays off most clearly as `kN` and the block width grow. The systems lesson is constant: identify the reuse, then choose the cheapest place in the hierarchy to capture it.</span>
+Focus on four consecutive starts, say 20 through 23. At the first weight their samples occupy positions 20 through 23. At the next weight the positions are 21 through 24. The individual windows overlap, but at any given weight the group is reading consecutive addresses.
 
----
+A GPU executes threads in groups called warps. When nearby threads request nearby addresses together, the memory hardware can often serve those requests with fewer transactions. This property is called **coalescing**. The exact number of transactions also depends on alignment and which threads are active.
 
-## <span style="font-size: 16px;">Worked Example</span>
+The weights have a different access pattern. At a given distance every thread in the group needs the very same coefficient. Repeated requests for a small filter can benefit from caching. The number of products alone therefore tells you little about how many bytes reach the device's external memory.
 
-<span style="font-size: 14px;">Take $N = 6$, $kN = 3$, so the output length is $6 - 3 + 1 = 4$. Output $0$ reads `input[0,1,2]`, output $1$ reads `input[1,2,3]`, output $2$ reads `input[2,3,4]`, output $3$ reads `input[3,4,5]`.</span>
+For a more concrete comparison, sixteen consecutive windows of length five use eighty sample contributions. Their combined span runs from the first start through the last start plus four, covering just twenty distinct samples. This gap explains why reuse matters in convolution. Counting distinct samples describes an opportunity for reuse, while counting contributions describes the work each result requires.
 
-* <span style="font-size: 14px;">**Overlap:** outputs $0$ and $1$ share `input[1,2]` - they differ by exactly one element, the `kN-1 = 2` reuse.</span>
-* <span style="font-size: 14px;">**Naive traffic:** four threads issue $4 \times 3 = 12$ input loads for an array of only 6 elements, so the interior values are each fetched up to three times.</span>
+## What changes with filter length
 
-<span style="font-size: 14px;">A block-wide shared tile loads `input[0..5]` once (the 4-output span plus a 2-element halo) and serves all 12 window reads from shared memory, cutting global input traffic from 12 loads to 6. The reuse factor here is $12/6 = 2$; for a longer block of $T$ outputs the tile loads $T + kN - 1$ elements to satisfy $T \cdot kN$ window reads, so the factor approaches `kN` as $T$ grows.</span>
+A filter of length one leaves the output length unchanged. With weight $-2$, every reading simply changes sign and doubles in magnitude. No two windows share a sample in this case, so the calculation resembles a pointwise scale.
 
----
+At the opposite extreme a filter as long as the recording produces one dot product. The prescribed mapping then has only one useful thread even though that thread may have considerable arithmetic to perform. The mapping is easy to understand across both extremes, but the amount of parallel work varies substantially.
 
-## <span style="font-size: 16px;">Pitfalls</span>
+For a fixed signal length, increasing the filter length has two opposing effects. Each answer takes more products and there are fewer answers. The total number of products across all windows is
 
-* <span style="font-size: 14px;">**Forgetting the halo.** A shared tile sized to only the block's outputs omits the trailing `kN-1` inputs the last threads need, producing wrong results at the tile boundary.</span>
-* <span style="font-size: 14px;">**Missing `__syncthreads()` after the tile load.** Reading the shared window before every lane has finished writing the tile is a race that yields nondeterministic output.</span>
-* <span style="font-size: 14px;">**Out-of-bounds from the bounds check.** Omitting `if (idx < N - kN + 1)` lets tail threads in the rounded-up final block read and write past the valid output range.</span>
-* <span style="font-size: 14px;">**Filter in global memory.** Leaving the weights in global memory adds `kN` redundant loads per thread; constant memory broadcasts them once per warp.</span>
+$$
+kN(N-kN+1).
+$$
 
----
+With ten samples, filters of lengths two and nine both require eighteen products. The first spreads them across nine answers while the second spreads them across two. Equal arithmetic counts can therefore describe quite different workloads on a GPU.
+
+## Checks that expose different errors
+
+A constant signal makes every valid window identical. If the constant is $c$, the response is $c$ times the sum of the weights. Our rise detector has weights summing to zero, so a steady reading of any magnitude produces zero throughout. This checks whether all three contributions are present.
+
+A single nonzero sample gives more information about alignment. Place a one at position two of a six-sample signal filled otherwise with zeros. With weights $(2, 3, 5)$, the four outputs are $5, 3, 2, 0$. The sample meets the last weight first as the window approaches from the left. Seeing those values in descending order is consistent with keeping the filter fixed throughout.
+
+For fractional inputs, a sum of many products may differ slightly from hand arithmetic because float32 rounds intermediate values. Start with small integers and exactly representable halves when checking which samples participate. A missing window or reversed response pattern is usually much easier to diagnose with those values.
+
+## Common mistakes to avoid
+
+- **Reversing an asymmetric filter.** The first coefficient belongs to the earliest sample in each window under the convention used here.
+- **Dropping the last complete window.** A window ending precisely at the final sample has all the readings it needs.
+- **Using the signal length as the number of answers.** A valid reading position can still be too late to start a full window.
+- **Restarting the signal at a block boundary.** The recording remains continuous even when adjacent responses belong to different blocks.
+- **Carrying a sum between windows.** A shared reading can receive a different weight in every window that contains it, so each response needs its own total.
